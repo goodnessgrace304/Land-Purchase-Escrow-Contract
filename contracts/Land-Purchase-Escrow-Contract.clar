@@ -11,9 +11,18 @@
 (define-constant ERR-FUNDS-NOT-DEPOSITED (err u110))
 (define-constant ERR-CANNOT-CANCEL (err u111))
 (define-constant ERR-ALREADY-COMPLETED (err u112))
+(define-constant ERR-DISPUTE-EXISTS (err u113))
+(define-constant ERR-DISPUTE-NOT-FOUND (err u114))
+(define-constant ERR-NOT-ARBITER (err u115))
+(define-constant ERR-ALREADY-VOTED (err u116))
+(define-constant ERR-VOTING-PERIOD-ENDED (err u117))
+(define-constant ERR-INSUFFICIENT-ARBITERS (err u118))
 
 (define-data-var contract-owner principal tx-sender)
 (define-data-var escrow-fee uint u10000)
+(define-data-var voting-period uint u1008)
+(define-data-var min-arbiters uint u3)
+(define-data-var active-arbiter-count uint u0)
 
 (define-map escrows
     uint
@@ -26,7 +35,7 @@
         inspection-period: uint,
         closing-date: uint,
         created-at: uint,
-        status: (string-ascii 20),
+        status: (string-ascii 25),
         seller-signed: bool,
         buyer-signed: bool,
         funds-deposited: bool,
@@ -56,6 +65,38 @@
 
 (define-data-var next-escrow-id uint u1)
 (define-data-var next-land-id uint u1)
+(define-data-var next-dispute-id uint u1)
+
+(define-map arbiters
+    principal
+    bool
+)
+
+(define-map disputes
+    uint
+    {
+        escrow-id: uint,
+        initiator: principal,
+        created-at: uint,
+        voting-deadline: uint,
+        total-arbiters: uint,
+        votes-for-buyer: uint,
+        votes-for-seller: uint,
+        resolved: bool,
+        outcome: (string-ascii 20),
+    }
+)
+
+(define-map dispute-votes
+    {
+        dispute-id: uint,
+        arbiter: principal,
+    }
+    {
+        vote: (string-ascii 10),
+        voted-at: uint,
+    }
+)
 
 (define-read-only (get-contract-owner)
     (var-get contract-owner)
@@ -85,6 +126,28 @@
     (var-get next-land-id)
 )
 
+(define-read-only (get-dispute (dispute-id uint))
+    (map-get? disputes dispute-id)
+)
+
+(define-read-only (is-arbiter (arbiter principal))
+    (default-to false (map-get? arbiters arbiter))
+)
+
+(define-read-only (get-dispute-vote
+        (dispute-id uint)
+        (arbiter principal)
+    )
+    (map-get? dispute-votes {
+        dispute-id: dispute-id,
+        arbiter: arbiter,
+    })
+)
+
+(define-read-only (count-active-arbiters)
+    (var-get active-arbiter-count)
+)
+
 (define-public (set-contract-owner (new-owner principal))
     (begin
         (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
@@ -96,6 +159,27 @@
     (begin
         (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
         (ok (var-set escrow-fee new-fee))
+    )
+)
+
+(define-public (manage-arbiter
+        (arbiter principal)
+        (active bool)
+    )
+    (let ((current-status (default-to false (map-get? arbiters arbiter))))
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+        (map-set arbiters arbiter active)
+
+        (if (and active (not current-status))
+            (var-set active-arbiter-count (+ (var-get active-arbiter-count) u1))
+            (if (and (not active) current-status)
+                (var-set active-arbiter-count
+                    (- (var-get active-arbiter-count) u1)
+                )
+                true
+            )
+        )
+        (ok true)
     )
 )
 
@@ -359,6 +443,151 @@
 
         (map-set escrows escrow-id
             (merge escrow { status: "emergency-cancelled" })
+        )
+        (ok true)
+    )
+)
+
+(define-public (initiate-dispute (escrow-id uint))
+    (let (
+            (escrow (unwrap! (get-escrow escrow-id) ERR-ESCROW-NOT-FOUND))
+            (current-block stacks-block-height)
+            (dispute-id (var-get next-dispute-id))
+            (active-arbiters (count-active-arbiters))
+        )
+        (asserts!
+            (or (is-eq tx-sender (get seller escrow)) (is-eq tx-sender (get buyer escrow)))
+            ERR-INVALID-PARTICIPANT
+        )
+        (asserts! (is-none (get-dispute dispute-id)) ERR-DISPUTE-EXISTS)
+        (asserts! (>= active-arbiters (var-get min-arbiters))
+            ERR-INSUFFICIENT-ARBITERS
+        )
+        (asserts! (not (is-eq (get status escrow) "completed"))
+            ERR-ALREADY-COMPLETED
+        )
+
+        (map-set disputes dispute-id {
+            escrow-id: escrow-id,
+            initiator: tx-sender,
+            created-at: current-block,
+            voting-deadline: (+ current-block (var-get voting-period)),
+            total-arbiters: active-arbiters,
+            votes-for-buyer: u0,
+            votes-for-seller: u0,
+            resolved: false,
+            outcome: "pending",
+        })
+
+        (var-set next-dispute-id (+ dispute-id u1))
+        (ok dispute-id)
+    )
+)
+
+(define-public (vote-on-dispute
+        (dispute-id uint)
+        (vote-for-buyer bool)
+    )
+    (let (
+            (dispute (unwrap! (get-dispute dispute-id) ERR-DISPUTE-NOT-FOUND))
+            (current-block stacks-block-height)
+            (vote-key {
+                dispute-id: dispute-id,
+                arbiter: tx-sender,
+            })
+        )
+        (asserts! (is-arbiter tx-sender) ERR-NOT-ARBITER)
+        (asserts! (not (get resolved dispute)) ERR-ALREADY-COMPLETED)
+        (asserts! (< current-block (get voting-deadline dispute))
+            ERR-VOTING-PERIOD-ENDED
+        )
+        (asserts! (is-none (get-dispute-vote dispute-id tx-sender))
+            ERR-ALREADY-VOTED
+        )
+
+        (let ((vote-choice (if vote-for-buyer
+                "buyer"
+                "seller"
+            )))
+            (map-set dispute-votes vote-key {
+                vote: vote-choice,
+                voted-at: current-block,
+            })
+
+            (let (
+                    (new-buyer-votes (if vote-for-buyer
+                        (+ (get votes-for-buyer dispute) u1)
+                        (get votes-for-buyer dispute)
+                    ))
+                    (new-seller-votes (if vote-for-buyer
+                        (get votes-for-seller dispute)
+                        (+ (get votes-for-seller dispute) u1)
+                    ))
+                    (majority-threshold (/ (+ (get total-arbiters dispute) u1) u2))
+                )
+                (map-set disputes dispute-id
+                    (merge dispute {
+                        votes-for-buyer: new-buyer-votes,
+                        votes-for-seller: new-seller-votes,
+                    })
+                )
+
+                (if (or (>= new-buyer-votes majority-threshold) (>= new-seller-votes majority-threshold))
+                    (try! (resolve-dispute dispute-id))
+                    true
+                )
+            )
+        )
+        (ok true)
+    )
+)
+
+(define-public (resolve-dispute (dispute-id uint))
+    (let (
+            (dispute (unwrap! (get-dispute dispute-id) ERR-DISPUTE-NOT-FOUND))
+            (escrow (unwrap! (get-escrow (get escrow-id dispute)) ERR-ESCROW-NOT-FOUND))
+            (funds (unwrap! (get-escrow-funds (get escrow-id dispute))
+                ERR-ESCROW-NOT-FOUND
+            ))
+            (buyer-wins (> (get votes-for-buyer dispute) (get votes-for-seller dispute)))
+        )
+        (asserts! (not (get resolved dispute)) ERR-ALREADY-COMPLETED)
+
+        (let ((outcome (if buyer-wins
+                "buyer"
+                "seller"
+            )))
+            (map-set disputes dispute-id
+                (merge dispute {
+                    resolved: true,
+                    outcome: outcome,
+                })
+            )
+
+            (if buyer-wins
+                (begin
+                    (if (> (get total-deposited funds) u0)
+                        (try! (as-contract (stx-transfer? (get total-deposited funds) tx-sender
+                            (get buyer escrow)
+                        )))
+                        true
+                    )
+                    (map-set escrows (get escrow-id dispute)
+                        (merge escrow { status: "dispute-resolved-buyer" })
+                    )
+                )
+                (begin
+                    (if (> (get total-deposited funds) u0)
+                        (try! (as-contract (stx-transfer? (get total-deposited funds) tx-sender
+                            (get seller escrow)
+                        )))
+                        true
+                    )
+                    (map-set escrows (get escrow-id dispute)
+                        (merge escrow { status: "dispute-resolved-seller" })
+                    )
+                )
+            )
         )
         (ok true)
     )
