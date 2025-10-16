@@ -17,12 +17,19 @@
 (define-constant ERR-ALREADY-VOTED (err u116))
 (define-constant ERR-VOTING-PERIOD-ENDED (err u117))
 (define-constant ERR-INSUFFICIENT-ARBITERS (err u118))
+(define-constant ERR-NOT-CERTIFIED-APPRAISER (err u119))
+(define-constant ERR-VALUATION-EXISTS (err u120))
+(define-constant ERR-VALUATION-NOT-FOUND (err u121))
+(define-constant ERR-VALUATION-EXPIRED (err u122))
+(define-constant ERR-INVALID-VALUATION (err u123))
 
 (define-data-var contract-owner principal tx-sender)
 (define-data-var escrow-fee uint u10000)
 (define-data-var voting-period uint u1008)
 (define-data-var min-arbiters uint u3)
 (define-data-var active-arbiter-count uint u0)
+(define-data-var valuation-validity-period uint u4320)
+(define-data-var next-valuation-id uint u1)
 
 (define-map escrows
     uint
@@ -98,6 +105,39 @@
     }
 )
 
+(define-map certified-appraisers
+    principal
+    {
+        active: bool,
+        certification-date: uint,
+        total-valuations: uint,
+    }
+)
+
+(define-map property-valuations
+    uint
+    {
+        land-id: uint,
+        appraiser: principal,
+        valuation-amount: uint,
+        valuation-date: uint,
+        expiry-date: uint,
+        valuation-type: (string-ascii 30),
+        market-conditions: (string-ascii 100),
+        comparable-properties: uint,
+        confidence-score: uint,
+        verified: bool,
+    }
+)
+
+(define-map valuation-history
+    {
+        land-id: uint,
+        valuation-id: uint,
+    }
+    bool
+)
+
 (define-read-only (get-contract-owner)
     (var-get contract-owner)
 )
@@ -148,6 +188,36 @@
     (var-get active-arbiter-count)
 )
 
+(define-read-only (is-certified-appraiser (appraiser principal))
+    (match (map-get? certified-appraisers appraiser)
+        appraiser-info (get active appraiser-info)
+        false
+    )
+)
+
+(define-read-only (get-appraiser-info (appraiser principal))
+    (map-get? certified-appraisers appraiser)
+)
+
+(define-read-only (get-property-valuation (valuation-id uint))
+    (map-get? property-valuations valuation-id)
+)
+
+(define-read-only (get-next-valuation-id)
+    (var-get next-valuation-id)
+)
+
+(define-read-only (get-valuation-validity-period)
+    (var-get valuation-validity-period)
+)
+
+(define-read-only (is-valuation-valid (valuation-id uint))
+    (match (get-property-valuation valuation-id)
+        valuation (< stacks-block-height (get expiry-date valuation))
+        false
+    )
+)
+
 (define-public (set-contract-owner (new-owner principal))
     (begin
         (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
@@ -159,6 +229,14 @@
     (begin
         (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
         (ok (var-set escrow-fee new-fee))
+    )
+)
+
+(define-public (set-valuation-validity-period (new-period uint))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+        (asserts! (> new-period u0) ERR-INVALID-AMOUNT)
+        (ok (var-set valuation-validity-period new-period))
     )
 )
 
@@ -183,6 +261,30 @@
     )
 )
 
+(define-public (certify-appraiser
+        (appraiser principal)
+        (active bool)
+    )
+    (let (
+            (current-info (map-get? certified-appraisers appraiser))
+            (current-block stacks-block-height)
+        )
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+        
+        (match current-info
+            existing-info (map-set certified-appraisers appraiser
+                (merge existing-info { active: active })
+            )
+            (map-set certified-appraisers appraiser {
+                active: active,
+                certification-date: current-block,
+                total-valuations: u0,
+            })
+        )
+        (ok true)
+    )
+)
+
 (define-public (register-land
         (address (string-ascii 200))
         (size-acres uint)
@@ -199,6 +301,68 @@
         })
         (var-set next-land-id (+ land-id u1))
         (ok land-id)
+    )
+)
+
+(define-public (create-property-valuation
+        (land-id uint)
+        (valuation-amount uint)
+        (valuation-type (string-ascii 30))
+        (market-conditions (string-ascii 100))
+        (comparable-properties uint)
+        (confidence-score uint)
+    )
+    (let (
+            (valuation-id (var-get next-valuation-id))
+            (current-block stacks-block-height)
+            (expiry-block (+ current-block (var-get valuation-validity-period)))
+            (appraiser-info (unwrap! (get-appraiser-info tx-sender) ERR-NOT-CERTIFIED-APPRAISER))
+        )
+        (asserts! (is-certified-appraiser tx-sender) ERR-NOT-CERTIFIED-APPRAISER)
+        (asserts! (is-some (get-land-details land-id)) ERR-ESCROW-NOT-FOUND)
+        (asserts! (> valuation-amount u0) ERR-INVALID-VALUATION)
+        (asserts! (<= confidence-score u100) ERR-INVALID-VALUATION)
+        
+        (map-set property-valuations valuation-id {
+            land-id: land-id,
+            appraiser: tx-sender,
+            valuation-amount: valuation-amount,
+            valuation-date: current-block,
+            expiry-date: expiry-block,
+            valuation-type: valuation-type,
+            market-conditions: market-conditions,
+            comparable-properties: comparable-properties,
+            confidence-score: confidence-score,
+            verified: false,
+        })
+        
+        (map-set valuation-history {
+            land-id: land-id,
+            valuation-id: valuation-id,
+        } true)
+        
+        (map-set certified-appraisers tx-sender
+            (merge appraiser-info {
+                total-valuations: (+ (get total-valuations appraiser-info) u1)
+            })
+        )
+        
+        (var-set next-valuation-id (+ valuation-id u1))
+        (ok valuation-id)
+    )
+)
+
+(define-public (verify-property-valuation (valuation-id uint))
+    (let (
+            (valuation (unwrap! (get-property-valuation valuation-id) ERR-VALUATION-NOT-FOUND))
+        )
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+        (asserts! (< stacks-block-height (get expiry-date valuation)) ERR-VALUATION-EXPIRED)
+        
+        (map-set property-valuations valuation-id
+            (merge valuation { verified: true })
+        )
+        (ok true)
     )
 )
 
