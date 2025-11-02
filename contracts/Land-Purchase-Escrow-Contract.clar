@@ -30,6 +30,7 @@
 (define-data-var active-arbiter-count uint u0)
 (define-data-var valuation-validity-period uint u4320)
 (define-data-var next-valuation-id uint u1)
+(define-data-var fee-recipient (optional principal) none)
 
 (define-map escrows
     uint
@@ -142,6 +143,10 @@
     (var-get contract-owner)
 )
 
+(define-read-only (get-fee-recipient)
+    (default-to (var-get contract-owner) (var-get fee-recipient))
+)
+
 (define-read-only (get-escrow-fee)
     (var-get escrow-fee)
 )
@@ -232,6 +237,14 @@
     )
 )
 
+(define-public (set-fee-recipient (who principal))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+        (var-set fee-recipient (some who))
+        (ok who)
+    )
+)
+
 (define-public (set-valuation-validity-period (new-period uint))
     (begin
         (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
@@ -270,7 +283,7 @@
             (current-block stacks-block-height)
         )
         (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
-        
+
         (match current-info
             existing-info (map-set certified-appraisers appraiser
                 (merge existing-info { active: active })
@@ -322,7 +335,7 @@
         (asserts! (is-some (get-land-details land-id)) ERR-ESCROW-NOT-FOUND)
         (asserts! (> valuation-amount u0) ERR-INVALID-VALUATION)
         (asserts! (<= confidence-score u100) ERR-INVALID-VALUATION)
-        
+
         (map-set property-valuations valuation-id {
             land-id: land-id,
             appraiser: tx-sender,
@@ -335,30 +348,30 @@
             confidence-score: confidence-score,
             verified: false,
         })
-        
+
         (map-set valuation-history {
             land-id: land-id,
             valuation-id: valuation-id,
-        } true)
-        
-        (map-set certified-appraisers tx-sender
-            (merge appraiser-info {
-                total-valuations: (+ (get total-valuations appraiser-info) u1)
-            })
+        }
+            true
         )
-        
+
+        (map-set certified-appraisers tx-sender
+            (merge appraiser-info { total-valuations: (+ (get total-valuations appraiser-info) u1) })
+        )
+
         (var-set next-valuation-id (+ valuation-id u1))
         (ok valuation-id)
     )
 )
 
 (define-public (verify-property-valuation (valuation-id uint))
-    (let (
-            (valuation (unwrap! (get-property-valuation valuation-id) ERR-VALUATION-NOT-FOUND))
-        )
+    (let ((valuation (unwrap! (get-property-valuation valuation-id) ERR-VALUATION-NOT-FOUND)))
         (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
-        (asserts! (< stacks-block-height (get expiry-date valuation)) ERR-VALUATION-EXPIRED)
-        
+        (asserts! (< stacks-block-height (get expiry-date valuation))
+            ERR-VALUATION-EXPIRED
+        )
+
         (map-set property-valuations valuation-id
             (merge valuation { verified: true })
         )
@@ -537,7 +550,7 @@
         (asserts! (< current-block (get closing-date escrow)) ERR-ESCROW-EXPIRED)
 
         (try! (as-contract (stx-transfer? seller-payment tx-sender (get seller escrow))))
-        (try! (as-contract (stx-transfer? fee-amount tx-sender (var-get contract-owner))))
+        (try! (as-contract (stx-transfer? fee-amount tx-sender (get-fee-recipient))))
 
         (let ((land (unwrap! (get-land-details (get land-id escrow)) ERR-ESCROW-NOT-FOUND)))
             (map-set land-details (get land-id escrow)
